@@ -63,3 +63,4 @@ c.eventStore.commit([
 -	durable
 -	prefetch
 -	appId
+-	onConnectionLost: called once with the error when the broker closes the connection or the subscribe channel (the bus does not reconnect); defaults to `process.exit(1)`
