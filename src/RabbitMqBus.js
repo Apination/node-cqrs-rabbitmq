@@ -21,6 +21,10 @@ const _pubChannelPromise = Symbol('pub channel');
 const _queueName = Symbol('queue');
 const _handlers = Symbol('consumers');
 const _queueOptions = Symbol('options');
+const _connectionLostHook = Symbol('connection lost hook');
+const _isConnectionLostReported = Symbol('connection lost reported');
+
+const CONNECTION_LOST_EXIT_CODE = 1;
 
 let messagesBeingProcessedInParallel = 0
 
@@ -182,6 +186,14 @@ function assertDeadLetterExchange(channel, deadLetterExchange, logger) {
 }
 
 /**
+ * Ends the process with a failure exit code, so the process manager restarts it
+ * and the new process subscribes again.
+ */
+function exitProcessWithFailure() {
+	process.exit(CONNECTION_LOST_EXIT_CODE);
+}
+
+/**
  * Subscribes the channel to the given queue
  *
  * @param {string} queueName
@@ -207,9 +219,11 @@ module.exports = class RabbitMqBus {
 	}
 
 	/**
-	 * Creates an instance of RabbitMqBus
+	 * Creates an instance of RabbitMqBus. The bus does not reconnect: when the broker closes the
+	 * connection or the subscribe channel, it calls `options.onConnectionLost` once with the reason.
+	 * Without that option it ends the process with exit code 1.
 	 *
-	 * @param {{connectionString:string, appId:string, queue:string, queuePrefix:string, durable: boolean, prefetch:number}} options
+	 * @param {{connectionString:string, appId:string, queue:string, queuePrefix:string, durable: boolean, prefetch:number, onConnectionLost:function(Error)}} options
 	 */
 	constructor(options) {
 		if (!options) throw new TypeError('options argument required');
@@ -217,6 +231,8 @@ module.exports = class RabbitMqBus {
 			throw new TypeError('options.connectionString argument must be a non-empty String');
 		if (options.durable && !options.queue)
 			throw new TypeError('options.queue argument is required, when options.durable is true');
+		if (options.onConnectionLost !== undefined && typeof options.onConnectionLost !== 'function')
+			throw new TypeError('options.onConnectionLost argument, when provided, must be a Function');
 
 		this._appId = options.appId || undefined;
 		this._logger = {
@@ -224,6 +240,8 @@ module.exports = class RabbitMqBus {
 			info: createLogger('cqrs:info:rabbitmq' + (this._appId ? ':' + this._appId : ''))
 		};
 		this._handle = this._handle.bind(this);
+
+		this[_connectionLostHook] = options.onConnectionLost || exitProcessWithFailure;
 
 		this[_queueName] = options.queue || options.queuePrefix && (options.queuePrefix + uuid.v4().replace(/-/g, '')) || undefined;
 
@@ -261,6 +279,8 @@ module.exports = class RabbitMqBus {
 		this[_connectionPromise] = reconnect(() => amqp.connect(connectionString), null, null, this._logger.info);
 		this[_connectionPromise].then(cn => {
 			this._logger.info(`connected to ${reconnect.mask(connectionString)}`);
+
+			cn.on('close', err => this._reportConnectionLost(err || new Error('connection closed')));
 		});
 		return this[_connectionPromise];
 	}
@@ -294,10 +314,31 @@ module.exports = class RabbitMqBus {
 			.then(cn => cn.createChannel())
 			.then(ch => {
 				this._logger.debug('subscribe channel established');
+
+				// amqplib closes every channel before the connection emits 'close' with the broker's
+				// reason, so the channel reports a tick later and that reason is the one reported.
+				ch.on('close', () => setImmediate(() => this._reportConnectionLost(new Error('subscribe channel closed'))));
+
 				if (this[_subChannelPrefetch])
 					ch.prefetch(this[_subChannelPrefetch]);
 				return ch;
 			});
+	}
+
+	/**
+	 * Logs the lost connection and calls the onConnectionLost hook, once per bus: a closed
+	 * connection closes the subscribe channel too, and both report here.
+	 *
+	 * @param {Error} error
+	 */
+	_reportConnectionLost(error) {
+		if (this[_isConnectionLostReported]) return;
+
+		this[_isConnectionLostReported] = true;
+
+		this._logger.info(`connection to the broker lost: ${error.message}`);
+
+		this[_connectionLostHook](error);
 	}
 
 	on(messageType, handler) {
